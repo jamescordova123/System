@@ -2,7 +2,13 @@
 
 namespace App\Providers;
 
+use App\Jobs\RefreshRiskPredictions;
+use App\Models\BillingLineItem;
+use App\Models\BillingStatement;
 use App\Models\BrandingSetting;
+use App\Models\Enrollment;
+use App\Models\Payment;
+use App\Models\Student;
 use App\Models\SecuritySetting;
 use App\Services\AuditLogger;
 use Carbon\CarbonImmutable;
@@ -54,6 +60,35 @@ class AppServiceProvider extends ServiceProvider
         });
 
         $this->registerSecurityListeners();
+        $this->registerRiskRefresh();
+    }
+
+    /**
+     * Keep Risk Analytics current: any change to payments, billing, enrollments or students re-runs
+     * risk:predict right after the response is sent (no queue worker needed).
+     */
+    private function registerRiskRefresh(): void
+    {
+        $queued = false; // one run per request, even if the request saves many rows
+
+        $refresh = function () use (&$queued): void {
+            // seeders, imports and artisan commands rely on `risk:predict` / the scheduler instead
+            if ($queued || app()->runningInConsole()) {
+                return;
+            }
+            $queued = true;
+
+            try {
+                RefreshRiskPredictions::dispatchAfterResponse();
+            } catch (\Throwable $e) {
+                report($e); // never block a payment or enrollment because the refresh could not start
+            }
+        };
+
+        foreach ([Payment::class, BillingLineItem::class, BillingStatement::class, Enrollment::class, Student::class] as $model) {
+            $model::saved($refresh);
+            $model::deleted($refresh);
+        }
     }
 
     /**
